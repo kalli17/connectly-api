@@ -5,5 +5,6 @@ from django.urls import path, include
 urlpatterns = [
     path('admin/', admin.site.urls),
     path('api-auth/', include('rest_framework.urls')),
-    path('posts/', include('posts.urls')),  # Add this line
+    path('accounts/', include('allauth.urls')),  # Django allauth URLs
+    path('posts/', include('posts.urls')),
 ]
