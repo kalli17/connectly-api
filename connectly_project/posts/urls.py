@@ -17,6 +17,7 @@ urlpatterns = [
     path('posts/', views.get_posts, name='get_posts'),
     path('posts/create/', views.create_post, name='create_post'),
     path('posts/<int:post_id>/', views.get_post_detail, name='get_post_detail'),
+    path('posts/<int:post_id>/delete/', views.delete_post, name='delete_post'),
     
     # Like endpoint
     path('posts/<int:post_id>/like/', views.like_post, name='like_post'),
@@ -24,6 +25,7 @@ urlpatterns = [
     # Comment endpoints
     path('posts/<int:post_id>/comment/', views.comment_on_post, name='comment_on_post'),
     path('posts/<int:post_id>/comments/', views.get_post_comments, name='get_post_comments'),
+    path('comments/<int:comment_id>/delete/', views.delete_comment, name='delete_comment'),
     
     # Feed endpoint
     path('feed/', views.get_feed, name='get_feed'),

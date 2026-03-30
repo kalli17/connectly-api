@@ -519,6 +519,58 @@ SOCIALACCOUNT_PROVIDERS = {
    Header: Authorization: Token <auth_token>
    ✓ Expect: 200 with user data
 
+---
+
+## Access Control Flow (RBAC + Privacy)
+
+### Sensitive Operation Flow (Delete Post/Delete Comment)
+
+```
+Client -> API (DELETE)
+   |
+   +-- Validate Token (TokenAuthentication)
+   |      |
+   |      +-- invalid/missing -> 401 Unauthorized
+   |
+   +-- Resolve Custom User from request.user.email
+   |      |
+   |      +-- not found -> 404 User account not found
+   |
+   +-- Role Check
+   |      |
+   |      +-- role != admin -> 403 Admin role required
+   |      +-- role == admin -> continue
+   |
+   +-- Fetch Target Resource
+   |      |
+   |      +-- not found -> 404 Not found
+   |
+   +-- Delete Resource -> 200 Success
+```
+
+### Data Retrieval Flow (Post Detail / Feed / Comments)
+
+```
+Client -> API (GET)
+   |
+   +-- If authenticated, map token user -> Custom User
+   |
+   +-- Privacy Check
+          |
+          +-- post.privacy == public -> allow
+          +-- post.privacy == private and requester is owner -> allow
+          +-- post.privacy == private and requester role is admin -> allow
+          +-- otherwise -> 403 This post is private
+```
+
+### Implemented Rules
+
+1. `admin` can delete any post/comment.
+2. Non-admin users cannot delete posts/comments.
+3. Private posts are visible only to owner and admin.
+4. Feed and post list are privacy-filtered (no private post leakage).
+5. Likes/comments on private posts are blocked for unauthorized users.
+
 3. Test Logout
    POST /posts/auth/logout/
    Header: Authorization: Token <auth_token>

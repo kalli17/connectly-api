@@ -4,7 +4,7 @@
 
 ### Base URL
 ```
-http://localhost:8000/api/
+http://localhost:8000/posts/
 ```
 
 ### Prerequisites
@@ -25,6 +25,156 @@ Follow this order to test all endpoints properly:
 5. Get Post Details
 6. Get Paginated Comments
 7. Test Error Cases
+
+---
+
+## RBAC and Privacy Test Plan (Postman)
+
+### Prerequisite Data Setup
+
+1. Create three users:
+   - `admin_user` (set role to `admin` in DB)
+   - `normal_user_a`
+   - `normal_user_b`
+2. Create tokens for all users via Google login flow.
+3. Create posts:
+   - Public post by user A
+   - Private post by user A (`"privacy": "private"`)
+4. Create one comment on public post for delete testing.
+
+### Environment Variables
+
+Store the following in Postman environment:
+1. `base_url` = `http://localhost:8000/posts`
+2. `admin_token`
+3. `user_a_token`
+4. `user_b_token`
+5. `public_post_id`
+6. `private_post_id`
+7. `comment_id`
+
+### Successful Requests
+
+| Test ID | Endpoint | Actor | Expected |
+|---|---|---|---|
+| RBAC-S-01 | DELETE `/posts/{public_post_id}/delete/` | Admin | `200` |
+| RBAC-S-02 | DELETE `/comments/{comment_id}/delete/` | Admin | `200` |
+| PRIV-S-01 | GET `/posts/{private_post_id}/` | Owner (user A) | `200` |
+| PRIV-S-02 | GET `/feed/` | User A | Includes own private posts |
+| PRIV-S-03 | POST `/posts/{private_post_id}/comment/` | Owner (user A) | `201` |
+
+### Failed Requests (Invalid Permissions/Privacy)
+
+| Test ID | Endpoint | Actor | Expected |
+|---|---|---|---|
+| RBAC-F-01 | DELETE `/posts/{public_post_id}/delete/` | User B | `403` |
+| RBAC-F-02 | DELETE `/comments/{comment_id}/delete/` | User B | `403` |
+| RBAC-F-03 | DELETE `/posts/{public_post_id}/delete/` | No token | `401` |
+| PRIV-F-01 | GET `/posts/{private_post_id}/` | User B | `403` |
+| PRIV-F-02 | POST `/posts/{private_post_id}/like/` | User B | `403` |
+| PRIV-F-03 | POST `/posts/{private_post_id}/comment/` | User B | `403` |
+
+### Edge Cases
+
+| Test ID | Endpoint | Input | Expected |
+|---|---|---|---|
+| EDGE-01 | DELETE `/posts/999999/delete/` | Valid admin token | `404` |
+| EDGE-02 | DELETE `/comments/999999/delete/` | Valid admin token | `404` |
+| EDGE-03 | POST `/posts/create/` | Invalid privacy value | `400` |
+| EDGE-04 | POST `/users/create/` | Invalid role value | `400` |
+| EDGE-05 | GET `/feed/` | Anonymous | Only public posts |
+
+### Example Postman Tests (Permission Assertions)
+
+Use these in the Tests tab:
+
+```javascript
+pm.test("Status is expected", function () {
+    pm.expect(pm.response.code).to.be.oneOf([200, 201, 400, 401, 403, 404]);
+});
+```
+
+For a specific negative test (RBAC non-admin delete):
+
+```javascript
+pm.test("Non-admin delete blocked", function () {
+    pm.response.to.have.status(403);
+    const jsonData = pm.response.json();
+    pm.expect(jsonData.error).to.include("Admin role required");
+});
+```
+
+For private post access denied:
+
+```javascript
+pm.test("Private post access denied for non-owner", function () {
+    pm.response.to.have.status(403);
+    const jsonData = pm.response.json();
+    pm.expect(jsonData.error).to.include("private");
+});
+```
+
+---
+
+## Performance Testing (Pagination + Caching)
+
+### A. Validate Pagination
+
+1. Create at least 15 posts.
+2. Send:
+    - `GET /feed/?page=1&page_size=5`
+    - `GET /feed/?page=2&page_size=5`
+    - `GET /feed/?page=3&page_size=5`
+3. Verify:
+    - `current_page` changes correctly.
+    - `posts` lengths match expected page size.
+    - No duplicate post IDs across different pages.
+
+Postman test example:
+
+```javascript
+pm.test("Pagination metadata is valid", function () {
+     const body = pm.response.json();
+     pm.expect(body).to.have.property('current_page');
+     pm.expect(body).to.have.property('total_pages');
+     pm.expect(body).to.have.property('posts');
+});
+```
+
+### B. Validate Caching
+
+1. Send the same request twice:
+    - `GET /feed/?page=1&page_size=5&filter=all&sort=recent`
+2. Expected behavior:
+    - First response: `cache_status = "miss"`
+    - Second response: `cache_status = "hit"`
+3. Trigger cache invalidation:
+    - Create a post or add a comment/like.
+4. Send the same feed request again.
+5. Expect: `cache_status = "miss"` and updated data present.
+
+Postman test example:
+
+```javascript
+pm.test("Feed response includes cache status", function () {
+     const body = pm.response.json();
+     pm.expect(body).to.have.property('cache_status');
+     pm.expect(['hit', 'miss']).to.include(body.cache_status);
+});
+```
+
+### C. Measure Response Time Improvement
+
+1. Capture response time from Postman for first request (miss).
+2. Capture response time for immediate repeated request (hit).
+3. Document both in table:
+
+| Request | Cache Status | Response Time (ms) | Notes |
+|---|---|---|---|
+| `GET /feed/?page=1&page_size=5` | miss | (record value) | Initial fetch |
+| same request again | hit | (record value) | Cached response |
+
+Expected result: cache hit is usually faster than miss.
 
 ---
 

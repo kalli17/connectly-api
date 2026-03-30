@@ -5,7 +5,7 @@ from .models import User, Post, Like, Comment, Follow
 class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
-        fields = ['id', 'username', 'email', 'created_at']
+        fields = ['id', 'username', 'email', 'role', 'created_at']
         read_only_fields = ['id', 'created_at']
 
 
@@ -34,7 +34,7 @@ class PostSerializer(serializers.ModelSerializer):
     
     class Meta:
         model = Post
-        fields = ['id', 'content', 'author', 'author_username', 'created_at', 'like_count', 'comment_count']
+        fields = ['id', 'content', 'author', 'author_username', 'privacy', 'created_at', 'like_count', 'comment_count']
         read_only_fields = ['id', 'created_at', 'author_username', 'like_count', 'comment_count']
     
     def get_like_count(self, obj):

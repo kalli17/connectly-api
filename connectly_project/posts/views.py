@@ -2,6 +2,8 @@ import json
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
+from django.core.cache import cache
+from django.db.models import Q
 from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.authentication import TokenAuthentication
 from rest_framework.permissions import IsAuthenticated, IsAuthenticatedOrReadOnly
@@ -14,10 +16,54 @@ from .serializers import (
 )
 
 
+FEED_CACHE_TIMEOUT_SECONDS = 60
+FEED_CACHE_VERSION_KEY = 'feed_cache_version'
+
+
+def get_feed_cache_version():
+    # Versioned keys let us invalidate all feed pages in O(1) by bumping one counter.
+    version = cache.get(FEED_CACHE_VERSION_KEY)
+    if version is None:
+        version = 1
+        cache.set(FEED_CACHE_VERSION_KEY, version, None)
+    return version
+
+
+def bump_feed_cache_version():
+    version = get_feed_cache_version() + 1
+    cache.set(FEED_CACHE_VERSION_KEY, version, None)
+    return version
+
+
+def build_feed_cache_key(user_id, filter_type, sort_order, page, page_size):
+    version = get_feed_cache_version()
+    return f"feed:v{version}:u{user_id}:f{filter_type}:s{sort_order}:p{page}:ps{page_size}"
+
+
+def get_custom_user_from_request(request):
+    if not request.user.is_authenticated:
+        return None
+    return User.objects.filter(email=request.user.email).first()
+
+
+def is_admin(custom_user):
+    return custom_user and custom_user.role == User.ROLE_ADMIN
+
+
+def can_view_post(custom_user, post):
+    if post.privacy == Post.PRIVACY_PUBLIC:
+        return True
+    if not custom_user:
+        return False
+    if is_admin(custom_user):
+        return True
+    return post.author_id == custom_user.id
+
+
 # ============= User Views =============
 def get_users(request):
     try:
-        users = list(User.objects.values('id', 'username', 'email', 'created_at'))
+        users = list(User.objects.values('id', 'username', 'email', 'role', 'created_at'))
         return JsonResponse(users, safe=False)
     except Exception as e:
         return JsonResponse({'error': str(e)}, status=500)
@@ -28,7 +74,10 @@ def create_user(request):
     if request.method == 'POST':
         try:
             data = json.loads(request.body)
-            user = User.objects.create(username=data['username'], email=data['email'])
+            role = data.get('role', User.ROLE_USER)
+            if role not in dict(User.ROLE_CHOICES):
+                return JsonResponse({'error': 'Invalid role value'}, status=400)
+            user = User.objects.create(username=data['username'], email=data['email'], role=role)
             return JsonResponse({'id': user.id, 'message': 'User created successfully'}, status=201)
         except Exception as e:
             return JsonResponse({'error': str(e)}, status=400)
@@ -39,7 +88,17 @@ def create_user(request):
 def get_posts(request):
     """Get all posts with like and comment counts"""
     try:
-        posts = Post.objects.all().order_by('-created_at')
+        current_user = get_custom_user_from_request(request)
+
+        if current_user and is_admin(current_user):
+            posts = Post.objects.all().order_by('-created_at')
+        elif current_user:
+            posts = Post.objects.filter(
+                Q(privacy=Post.PRIVACY_PUBLIC) | Q(author=current_user)
+            ).order_by('-created_at')
+        else:
+            posts = Post.objects.filter(privacy=Post.PRIVACY_PUBLIC).order_by('-created_at')
+
         serializer = PostSerializer(posts, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
     except Exception as e:
@@ -51,6 +110,9 @@ def get_post_detail(request, post_id):
     """Get a single post with like_count, comment_count, and recent comments"""
     try:
         post = Post.objects.get(id=post_id)
+        custom_user = get_custom_user_from_request(request)
+        if not can_view_post(custom_user, post):
+            return Response({'error': 'This post is private'}, status=status.HTTP_403_FORBIDDEN)
         serializer = PostDetailSerializer(post)
         return Response(serializer.data, status=status.HTTP_200_OK)
     except Post.DoesNotExist:
@@ -65,7 +127,11 @@ def create_post(request):
         try:
             data = json.loads(request.body)
             author = User.objects.get(id=data['author'])
-            post = Post.objects.create(content=data['content'], author=author)
+            privacy = data.get('privacy', Post.PRIVACY_PUBLIC)
+            if privacy not in dict(Post.PRIVACY_CHOICES):
+                return JsonResponse({'error': 'Invalid privacy value'}, status=400)
+            post = Post.objects.create(content=data['content'], author=author, privacy=privacy)
+            bump_feed_cache_version()
             return JsonResponse({'id': post.id, 'message': 'Post created successfully'}, status=201)
         except User.DoesNotExist:
             return JsonResponse({'error': 'Author not found'}, status=404)
@@ -75,26 +141,23 @@ def create_post(request):
 
 # ============= Like Views =============
 @api_view(['POST'])
+@authentication_classes([TokenAuthentication])
+@permission_classes([IsAuthenticated])
 def like_post(request, post_id):
     """Like a post - prevents duplicate likes"""
     try:
-        data = request.data
-        
-        # Validate required fields
-        if 'user' not in data:
-            return Response({'error': 'User ID is required'}, status=status.HTTP_400_BAD_REQUEST)
+        user = get_custom_user_from_request(request)
+        if not user:
+            return Response({'error': 'User account not found'}, status=status.HTTP_404_NOT_FOUND)
         
         # Check if post exists
         try:
             post = Post.objects.get(id=post_id)
         except Post.DoesNotExist:
             return Response({'error': 'Post not found'}, status=status.HTTP_404_NOT_FOUND)
-        
-        # Check if user exists
-        try:
-            user = User.objects.get(id=data['user'])
-        except User.DoesNotExist:
-            return Response({'error': 'User not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if not can_view_post(user, post):
+            return Response({'error': 'You cannot like a private post you cannot view'}, status=status.HTTP_403_FORBIDDEN)
         
         # Check if already liked
         existing_like = Like.objects.filter(user=user, post=post).first()
@@ -106,6 +169,7 @@ def like_post(request, post_id):
         
         # Create like
         like = Like.objects.create(user=user, post=post)
+        bump_feed_cache_version()
         serializer = LikeSerializer(like)
         
         return Response({
@@ -120,14 +184,17 @@ def like_post(request, post_id):
 
 # ============= Comment Views =============
 @api_view(['POST'])
+@authentication_classes([TokenAuthentication])
+@permission_classes([IsAuthenticated])
 def comment_on_post(request, post_id):
     """Add a comment to a post"""
     try:
         data = request.data
+        user = get_custom_user_from_request(request)
+        if not user:
+            return Response({'error': 'User account not found'}, status=status.HTTP_404_NOT_FOUND)
         
         # Validate required fields
-        if 'user' not in data:
-            return Response({'error': 'User ID is required'}, status=status.HTTP_400_BAD_REQUEST)
         if 'content' not in data or not data['content'].strip():
             return Response({'error': 'Comment content is required'}, status=status.HTTP_400_BAD_REQUEST)
         
@@ -136,12 +203,9 @@ def comment_on_post(request, post_id):
             post = Post.objects.get(id=post_id)
         except Post.DoesNotExist:
             return Response({'error': 'Post not found'}, status=status.HTTP_404_NOT_FOUND)
-        
-        # Check if user exists
-        try:
-            user = User.objects.get(id=data['user'])
-        except User.DoesNotExist:
-            return Response({'error': 'User not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if not can_view_post(user, post):
+            return Response({'error': 'You cannot comment on a private post you cannot view'}, status=status.HTTP_403_FORBIDDEN)
         
         # Create comment
         comment = Comment.objects.create(
@@ -149,6 +213,7 @@ def comment_on_post(request, post_id):
             post=post,
             content=data['content']
         )
+        bump_feed_cache_version()
         serializer = CommentSerializer(comment)
         
         return Response({
@@ -165,11 +230,15 @@ def comment_on_post(request, post_id):
 def get_post_comments(request, post_id):
     """Get all comments for a post with pagination"""
     try:
+        custom_user = get_custom_user_from_request(request)
         # Check if post exists
         try:
             post = Post.objects.get(id=post_id)
         except Post.DoesNotExist:
             return Response({'error': 'Post not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if not can_view_post(custom_user, post):
+            return Response({'error': 'This post is private'}, status=status.HTTP_403_FORBIDDEN)
         
         # Get comments
         comments = Comment.objects.filter(post=post).order_by('-created_at')
@@ -241,9 +310,44 @@ def get_feed(request):
                 page_size = 10
         except ValueError:
             page_size = 10
+
+        if sort_order not in ['recent', 'oldest']:
+            sort_order = 'recent'
+        if filter_type not in ['all', 'following']:
+            filter_type = 'all'
+
+        try:
+            page_number_for_key = int(page)
+            if page_number_for_key < 1:
+                page_number_for_key = 1
+        except (TypeError, ValueError):
+            page_number_for_key = 1
         
-        # Start with all posts
-        posts_query = Post.objects.all()
+        current_user = get_custom_user_from_request(request)
+        user_id = current_user.id if current_user else 0
+
+        # User-aware key prevents serving private/role-scoped data to other users.
+        cache_key = build_feed_cache_key(
+            user_id=user_id,
+            filter_type=filter_type,
+            sort_order=sort_order,
+            page=page_number_for_key,
+            page_size=page_size,
+        )
+        cached_payload = cache.get(cache_key)
+        if cached_payload is not None:
+            cached_payload['cache_status'] = 'hit'
+            return Response(cached_payload, status=status.HTTP_200_OK)
+
+        # Privacy is applied before any feed filtering so no private data leaks.
+        if current_user and is_admin(current_user):
+            posts_query = Post.objects.all()
+        elif current_user:
+            posts_query = Post.objects.filter(
+                Q(privacy=Post.PRIVACY_PUBLIC) | Q(author=current_user)
+            )
+        else:
+            posts_query = Post.objects.filter(privacy=Post.PRIVACY_PUBLIC)
         
         # Apply filter if user is authenticated and wants 'following' filter
         if filter_type == 'following':
@@ -253,20 +357,18 @@ def get_feed(request):
                 }, status=status.HTTP_401_UNAUTHORIZED)
             
             # Get the current user from our custom User model
-            try:
-                current_user = User.objects.get(email=request.user.email)
-            except User.DoesNotExist:
-                # If no custom user found, no follows exist
-                posts_query = Post.objects.none()
-                
-            if posts_query.exists() or not hasattr(locals(), 'current_user'):
-                # Get users that the current user follows
-                following_users = Follow.objects.filter(
-                    follower=current_user
-                ).values_list('following', flat=True)
-                
-                # Filter posts by followed users
-                posts_query = posts_query.filter(author__in=following_users)
+            if not current_user:
+                return Response({'error': 'User account not found'}, status=status.HTTP_404_NOT_FOUND)
+
+            # Get users that the current user follows
+            following_users = Follow.objects.filter(
+                follower=current_user
+            ).values_list('following', flat=True)
+
+            # Include followed users' posts and current user's own posts
+            posts_query = posts_query.filter(
+                Q(author__in=following_users) | Q(author=current_user)
+            )
         
         # Apply sorting
         if sort_order == 'oldest':
@@ -274,8 +376,8 @@ def get_feed(request):
         else:  # Default to 'recent'
             posts_query = posts_query.order_by('-created_at')
         
-        # Optimize queries by prefetching related data
-        posts_query = posts_query.prefetch_related('likes', 'comments', 'author')
+        # Reduce N+1 queries when serializing author, likes, and comments.
+        posts_query = posts_query.select_related('author').prefetch_related('likes', 'comments')
         
         # Pagination
         paginator = Paginator(posts_query, page_size)
@@ -290,7 +392,7 @@ def get_feed(request):
         # Serialize posts
         serializer = PostSerializer(posts_page, many=True)
         
-        return Response({
+        response_payload = {
             'total_posts': paginator.count,
             'total_pages': paginator.num_pages,
             'current_page': posts_page.number,
@@ -299,8 +401,13 @@ def get_feed(request):
             'has_previous': posts_page.has_previous(),
             'filter': filter_type,
             'sort': sort_order,
+            'cache_status': 'miss',
             'posts': serializer.data
-        }, status=status.HTTP_200_OK)
+        }
+
+        cache.set(cache_key, response_payload, FEED_CACHE_TIMEOUT_SECONDS)
+
+        return Response(response_payload, status=status.HTTP_200_OK)
         
     except Exception as e:
         return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -351,6 +458,7 @@ def follow_user(request, user_id):
             follower=current_user,
             following=user_to_follow
         )
+        bump_feed_cache_version()
         serializer = FollowSerializer(follow)
         
         return Response({
@@ -393,6 +501,7 @@ def unfollow_user(request, user_id):
         
         # Delete follow relationship
         follow.delete()
+        bump_feed_cache_version()
         
         return Response({
             'message': f'You have unfollowed {user_to_unfollow.username}'
@@ -444,6 +553,50 @@ def get_user_following(request, user_id):
             'following': serializer.data
         }, status=status.HTTP_200_OK)
         
+    except Exception as e:
+        return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(['DELETE'])
+@authentication_classes([TokenAuthentication])
+@permission_classes([IsAuthenticated])
+def delete_post(request, post_id):
+    """Delete a post (admin only)"""
+    try:
+        custom_user = get_custom_user_from_request(request)
+        if not is_admin(custom_user):
+            return Response({'error': 'Admin role required'}, status=status.HTTP_403_FORBIDDEN)
+
+        try:
+            post = Post.objects.get(id=post_id)
+        except Post.DoesNotExist:
+            return Response({'error': 'Post not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        post.delete()
+        bump_feed_cache_version()
+        return Response({'message': 'Post deleted successfully'}, status=status.HTTP_200_OK)
+    except Exception as e:
+        return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(['DELETE'])
+@authentication_classes([TokenAuthentication])
+@permission_classes([IsAuthenticated])
+def delete_comment(request, comment_id):
+    """Delete a comment (admin only)"""
+    try:
+        custom_user = get_custom_user_from_request(request)
+        if not is_admin(custom_user):
+            return Response({'error': 'Admin role required'}, status=status.HTTP_403_FORBIDDEN)
+
+        try:
+            comment = Comment.objects.get(id=comment_id)
+        except Comment.DoesNotExist:
+            return Response({'error': 'Comment not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        comment.delete()
+        bump_feed_cache_version()
+        return Response({'message': 'Comment deleted successfully'}, status=status.HTTP_200_OK)
     except Exception as e:
         return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 

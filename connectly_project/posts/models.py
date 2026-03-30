@@ -2,8 +2,18 @@ from django.db import models
 
 
 class User(models.Model):
+    ROLE_ADMIN = 'admin'
+    ROLE_USER = 'user'
+    ROLE_GUEST = 'guest'
+    ROLE_CHOICES = [
+        (ROLE_ADMIN, 'Admin'),
+        (ROLE_USER, 'User'),
+        (ROLE_GUEST, 'Guest'),
+    ]
+
     username = models.CharField(max_length=100, unique=True)
     email = models.EmailField(unique=True)
+    role = models.CharField(max_length=20, choices=ROLE_CHOICES, default=ROLE_USER)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -11,8 +21,16 @@ class User(models.Model):
 
 
 class Post(models.Model):
+    PRIVACY_PUBLIC = 'public'
+    PRIVACY_PRIVATE = 'private'
+    PRIVACY_CHOICES = [
+        (PRIVACY_PUBLIC, 'Public'),
+        (PRIVACY_PRIVATE, 'Private'),
+    ]
+
     content = models.TextField()
     author = models.ForeignKey(User, on_delete=models.CASCADE)
+    privacy = models.CharField(max_length=20, choices=PRIVACY_CHOICES, default=PRIVACY_PUBLIC)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):

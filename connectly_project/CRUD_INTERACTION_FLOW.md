@@ -4,7 +4,7 @@
 
 ### Base URL
 ```
-http://localhost:8000/api/
+http://localhost:8000/posts/
 ```
 
 ## Complete API Endpoint Map
@@ -298,6 +298,54 @@ No Comments → POST /comment → Comment Added → More Comments...
 2. **Query Phase**: Fetch from database
 3. **Aggregation**: Join related data, calculate counts
 4. **Pagination**: Apply for large datasets
+
+---
+
+## RBAC and Privacy Extensions
+
+### Admin-Only Delete Flow
+
+```
+DELETE /posts/{id}/delete/
+DELETE /comments/{id}/delete/
+
+Flow:
+1. Validate token (401 if missing/invalid)
+2. Resolve authenticated custom user
+3. Check role == admin (403 if not admin)
+4. Check target exists (404 if missing)
+5. Delete target (200 success)
+```
+
+### Post Privacy Read Flow
+
+```
+Applied on:
+- GET /posts/
+- GET /posts/{id}/
+- GET /posts/{id}/comments/
+- GET /feed/
+
+Privacy Rules:
+1. public post -> always visible
+2. private post -> visible only to owner
+3. admin -> can view all private posts
+4. others -> 403 for direct private access
+```
+
+### Like/Comment Privacy Guard
+
+```
+POST /posts/{id}/like/
+POST /posts/{id}/comment/
+
+Flow:
+1. Validate token and resolve user
+2. Validate target post exists
+3. Enforce privacy visibility check
+4. Create like/comment if authorized
+5. Return 403 when private post is inaccessible
+```
 5. **Serialization**: Format response
 6. **Response**: Return formatted data
 
@@ -331,19 +379,27 @@ GET /feed/?page=1&page_size=10&filter=all&sort=recent
 
 Flow:
 1. Parse query parameters (page, page_size, filter, sort)
-2. Validate page_size (max 100)
-3. If filter=following:
+2. Validate page_size (max 100) and normalize page/sort/filter
+3. Build user-aware cache key based on:
+    - cache version
+    - user id
+    - filter, sort, page, page_size
+4. Check cache:
+    a. Cache hit -> return cached response
+    b. Cache miss -> continue to database query
+5. If filter=following:
    a. Check authentication
    b. Get current user from token
    c. Query Follow table for followed users
    d. Filter posts by followed users
-4. Apply sorting (recent or oldest)
-5. Prefetch likes and comments for performance
-6. Apply pagination
-7. Serialize posts with counts
-8. Return posts with pagination metadata
+6. Apply sorting (recent or oldest)
+7. Optimize ORM query using select_related/prefetch_related
+8. Apply pagination
+9. Serialize posts with counts
+10. Write response to cache (TTL 60 seconds)
+11. Return posts with pagination metadata
 
-Request → Auth Check → Follow Query → Post Filter → Sort → Paginate → Response
+Request → Cache Check → Auth Check → Follow Query → Post Filter → Sort → Paginate → Cache Write → Response
 
 Response Example:
 {
@@ -355,9 +411,21 @@ Response Example:
     "has_previous": false,
     "filter": "following",
     "sort": "recent",
+        "cache_status": "miss",
     "posts": [...]
 }
 ```
+
+    ### 7.4 Feed Cache Invalidation Flow
+    ```
+    Write operation occurs (create/like/comment/follow/unfollow/delete)
+        ↓
+    Increment feed cache version
+        ↓
+    Existing feed keys become stale automatically
+        ↓
+    Next GET /feed request rebuilds cache with new version key
+    ```
 
 ### 7.2 Follow User
 ```

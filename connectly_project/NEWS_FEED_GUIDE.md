@@ -46,6 +46,13 @@ Retrieve posts with sorting, pagination, and filtering options.
 | filter | string | 'all' | 'all' or 'following' |
 | sort | string | 'recent' | 'recent' or 'oldest' |
 
+### Performance Enhancements
+
+1. `GET /posts/feed/` uses pagination to return only a subset of posts per request.
+2. Feed responses are cached for 60 seconds with user-aware cache keys.
+3. Any write action that affects feed data invalidates cached feed pages using cache versioning.
+4. Feed queries use `select_related('author')` and `prefetch_related('likes', 'comments')` to reduce query overhead.
+
 **Examples:**
 
 **Get all posts (default):**
@@ -80,6 +87,7 @@ Authorization: Token YOUR_TOKEN
     "has_previous": false,
     "filter": "all",
     "sort": "recent",
+    "cache_status": "miss",
     "posts": [
         {
             "id": 10,
@@ -93,6 +101,20 @@ Authorization: Token YOUR_TOKEN
     ]
 }
 ```
+
+`cache_status` meanings:
+1. `miss`: Data was generated from database and written to cache.
+2. `hit`: Data was served directly from cache.
+
+### Privacy Behavior in Feed
+
+1. Anonymous users see only `public` posts.
+2. Authenticated non-admin users see:
+    - all `public` posts
+    - their own `private` posts
+3. Admin users can see all posts, including private posts from other users.
+4. With `filter=following`, results are still privacy-filtered.
+5. Private posts from other users are excluded from non-admin feeds.
 
 ---
 
